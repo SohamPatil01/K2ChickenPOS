@@ -234,6 +234,19 @@ describe('weekly plan schedule', () => {
     );
     expect(upcomingPlanDates({ dayOfWeek: 0 }, now, 2)).toEqual(['2026-11-08', '2026-11-15']);
   });
+  it('supports multiple weekdays on one plan (Mon + Wed)', () => {
+    const now = istDateAt('2026-11-04', 12 * 60); // Wednesday noon
+    const plan = {
+      dayOfWeek: 1,
+      daysOfWeek: [1, 3], // Mon + Wed
+      reminderMinutes: 8 * 60,
+      skipDates: [] as string[],
+      status: 'ACTIVE' as const,
+    };
+    // Next reminder after Wed noon is next Monday
+    expect(nextPlanOccurrence(plan, now)?.forDate).toBe('2026-11-09');
+    expect(upcomingPlanDates(plan, now, 4)).toEqual(['2026-11-04', '2026-11-09', '2026-11-11', '2026-11-16']);
+  });
 });
 
 describe('notification policy', () => {

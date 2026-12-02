@@ -1,7 +1,13 @@
 import { prisma, Prisma } from '@azela-pos/db';
 import type { z } from 'zod';
-import { hhmmToMinutes, minutesToHhmm } from '../domain/time.js';
-import { isValidYmd, nextPlanOccurrence, upcomingPlanDates } from '../domain/weeklyPlan.js';
+import { hhmmToMinutes, minutesToHhmm, weekdayOfYmd, istParts } from '../domain/time.js';
+import {
+  daysFromPlanItems,
+  isValidYmd,
+  itemsForWeekday,
+  nextPlanOccurrence,
+  upcomingPlanDates,
+} from '../domain/weeklyPlan.js';
 import type { RequestedLine } from '../domain/quote.js';
 import type { weeklyPlanPatchSchema, weeklyPlanSchema } from '../contracts.js';
 import { HttpError } from '../errors.js';
@@ -10,12 +16,19 @@ import type { IdentityContext } from './identity.js';
 type PlanInput = z.infer<typeof weeklyPlanSchema>;
 type PlanPatch = z.infer<typeof weeklyPlanPatchSchema>;
 type PlanRow = Awaited<ReturnType<typeof prisma.weeklyPlan.findFirstOrThrow>>;
+type PlanItemLine = RequestedLine & { dayOfWeek?: number | null };
 
 export const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
-function schedule(plan: Pick<PlanRow, 'dayOfWeek' | 'reminderMinutes' | 'skipDates' | 'status'>) {
+function planItems(plan: PlanRow): PlanItemLine[] {
+  return plan.itemsJson as unknown as PlanItemLine[];
+}
+
+function schedule(plan: Pick<PlanRow, 'dayOfWeek' | 'reminderMinutes' | 'skipDates' | 'status' | 'itemsJson'>) {
+  const items = plan.itemsJson as unknown as PlanItemLine[];
   return {
     dayOfWeek: plan.dayOfWeek,
+    daysOfWeek: daysFromPlanItems(items, plan.dayOfWeek),
     reminderMinutes: plan.reminderMinutes,
     skipDates: plan.skipDates,
     status: plan.status === 'PAUSED' ? ('PAUSED' as const) : ('ACTIVE' as const),
@@ -23,14 +36,18 @@ function schedule(plan: Pick<PlanRow, 'dayOfWeek' | 'reminderMinutes' | 'skipDat
 }
 
 export function serializePlan(plan: PlanRow, now = new Date()) {
-  const next = nextPlanOccurrence(schedule(plan), now);
+  const sched = schedule(plan);
+  const next = nextPlanOccurrence(sched, now);
+  const daysOfWeek = sched.daysOfWeek ?? [plan.dayOfWeek];
   return {
     id: plan.id,
     name: plan.name,
     storeId: plan.storeId,
-    items: plan.itemsJson as unknown as RequestedLine[],
+    items: planItems(plan),
     dayOfWeek: plan.dayOfWeek,
     dayName: DAY_NAMES[plan.dayOfWeek],
+    daysOfWeek,
+    dayNames: daysOfWeek.map((d) => DAY_NAMES[d]),
     reminderTime: minutesToHhmm(plan.reminderMinutes),
     fulfillment: plan.fulfillment,
     addressId: plan.addressId,
@@ -39,7 +56,7 @@ export function serializePlan(plan: PlanRow, now = new Date()) {
     skipDates: plan.skipDates,
     nextPlanDate: next?.forDate ?? null,
     nextReminderAt: next?.remindAt.toISOString() ?? null,
-    upcomingDates: upcomingPlanDates(plan, now, 4),
+    upcomingDates: upcomingPlanDates(sched, now, 8),
     timezone: 'Asia/Kolkata',
     autoOrder: false,
   };
@@ -76,14 +93,16 @@ export async function createPlan(ctx: IdentityContext, input: PlanInput) {
   if (count >= 5) throw new HttpError(409, 'PLAN_LIMIT', 'You can have up to 5 weekly plans');
   await assertAddress(ctx, input.addressId);
   const reminderMinutes = hhmmToMinutes(input.reminderTime) as number;
-  const base = { dayOfWeek: input.dayOfWeek, reminderMinutes, skipDates: [] as string[], status: 'ACTIVE' as const };
+  const daysOfWeek = daysFromPlanItems(input.items, input.dayOfWeek);
+  const dayOfWeek = daysOfWeek.includes(input.dayOfWeek) ? input.dayOfWeek : daysOfWeek[0]!;
+  const base = { dayOfWeek, daysOfWeek, reminderMinutes, skipDates: [] as string[], status: 'ACTIVE' as const };
   const plan = await prisma.weeklyPlan.create({
     data: {
       identityId: ctx.identityId,
       storeId: input.storeId,
       name: input.name,
       itemsJson: input.items as unknown as Prisma.InputJsonValue,
-      dayOfWeek: input.dayOfWeek,
+      dayOfWeek,
       reminderMinutes,
       fulfillment: input.fulfillment,
       addressId: input.addressId ?? null,
@@ -97,11 +116,17 @@ export async function createPlan(ctx: IdentityContext, input: PlanInput) {
 export async function updatePlan(ctx: IdentityContext, id: string, patch: PlanPatch) {
   const plan = await own(ctx, id);
   if (patch.addressId !== undefined) await assertAddress(ctx, patch.addressId);
+  const items = (patch.items ?? planItems(plan)) as PlanItemLine[];
+  const dayOfWeek = patch.dayOfWeek ?? plan.dayOfWeek;
+  const daysOfWeek = daysFromPlanItems(items, dayOfWeek);
+  const primaryDay = daysOfWeek.includes(dayOfWeek) ? dayOfWeek : daysOfWeek[0]!;
   const merged = {
-    dayOfWeek: patch.dayOfWeek ?? plan.dayOfWeek,
+    dayOfWeek: primaryDay,
+    daysOfWeek,
     reminderMinutes: patch.reminderTime ? (hhmmToMinutes(patch.reminderTime) as number) : plan.reminderMinutes,
     skipDates: plan.skipDates,
     status: patch.status ?? (plan.status as 'ACTIVE' | 'PAUSED'),
+    itemsJson: items as unknown as PlanRow['itemsJson'],
   };
   const updated = await prisma.weeklyPlan.update({
     where: { id },
@@ -123,13 +148,14 @@ export async function updatePlan(ctx: IdentityContext, id: string, patch: PlanPa
 
 export async function skipPlanDate(ctx: IdentityContext, id: string, date: string, skip: boolean) {
   const plan = await own(ctx, id);
-  if (!isValidYmd(date) || !upcomingPlanDates(plan, new Date(), 8).includes(date)) {
+  const sched = schedule(plan);
+  if (!isValidYmd(date) || !upcomingPlanDates(sched, new Date(), 8).includes(date)) {
     throw new HttpError(400, 'INVALID_DATE', 'Choose one of the upcoming plan dates');
   }
   const skipDates = skip ? [...new Set([...plan.skipDates, date])].sort() : plan.skipDates.filter((d) => d !== date);
   const updated = await prisma.weeklyPlan.update({
     where: { id },
-    data: { skipDates, nextReminderAt: nextPlanOccurrence({ ...schedule(plan), skipDates }, new Date())?.remindAt ?? null },
+    data: { skipDates, nextReminderAt: nextPlanOccurrence({ ...sched, skipDates }, new Date())?.remindAt ?? null },
   });
   return serializePlan(updated);
 }
@@ -139,7 +165,16 @@ export async function deletePlan(ctx: IdentityContext, id: string) {
   await prisma.weeklyPlan.update({ where: { id }, data: { deletedAt: new Date(), status: 'PAUSED', nextReminderAt: null } });
 }
 
-export async function planLines(ctx: IdentityContext, id: string) {
+export async function planLines(ctx: IdentityContext, id: string, forDate?: string | null) {
   const plan = await own(ctx, id);
-  return { storeId: plan.storeId, lines: plan.itemsJson as unknown as RequestedLine[], plan };
+  const items = planItems(plan);
+  const ymd = forDate && isValidYmd(forDate) ? forDate : istParts(new Date()).ymd;
+  const day = weekdayOfYmd(ymd);
+  const lines = itemsForWeekday(items, day, plan.dayOfWeek);
+  // If today isn’t a plan day, fall back to the next plan day’s lines so “Order this now” still works.
+  const effective =
+    lines.length > 0
+      ? lines
+      : itemsForWeekday(items, daysFromPlanItems(items, plan.dayOfWeek)[0] ?? plan.dayOfWeek, plan.dayOfWeek);
+  return { storeId: plan.storeId, lines: effective as RequestedLine[], plan, forDate: ymd, dayOfWeek: day };
 }

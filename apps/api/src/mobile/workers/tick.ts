@@ -167,10 +167,18 @@ export async function runPlanReminders(now: Date, limit = 200): Promise<number> 
   let queued = 0;
   for (const plan of due) {
     const remindAt = plan.nextReminderAt as Date;
-    const occ = nextPlanOccurrence(
-      { dayOfWeek: plan.dayOfWeek, reminderMinutes: plan.reminderMinutes, skipDates: plan.skipDates, status: 'ACTIVE' },
-      new Date(remindAt.getTime() - 1)
-    );
+    const items = plan.itemsJson as Array<{ dayOfWeek?: number | null }>;
+    const daysOfWeek = [
+      ...new Set(items.map((i) => i.dayOfWeek).filter((d): d is number => d != null && d >= 0 && d <= 6)),
+    ].sort((a, b) => a - b);
+    const sched = {
+      dayOfWeek: plan.dayOfWeek,
+      daysOfWeek: daysOfWeek.length ? daysOfWeek : [plan.dayOfWeek],
+      reminderMinutes: plan.reminderMinutes,
+      skipDates: plan.skipDates,
+      status: 'ACTIVE' as const,
+    };
+    const occ = nextPlanOccurrence(sched, new Date(remindAt.getTime() - 1));
     const forDate = occ?.forDate ?? istParts(remindAt).ymd;
     const recentOrder = await prisma.mobileOrder.findFirst({
       where: { identityId: plan.identityId, createdAt: { gte: new Date(remindAt.getTime() - 3 * 86_400_000) } },
@@ -204,11 +212,7 @@ export async function runPlanReminders(now: Date, limit = 200): Promise<number> 
       where: { id: plan.id },
       data: {
         lastReminderAt: remindAt,
-        nextReminderAt:
-          nextPlanOccurrence(
-            { dayOfWeek: plan.dayOfWeek, reminderMinutes: plan.reminderMinutes, skipDates: plan.skipDates, status: 'ACTIVE' },
-            now
-          )?.remindAt ?? null,
+        nextReminderAt: nextPlanOccurrence(sched, now)?.remindAt ?? null,
       },
     });
   }

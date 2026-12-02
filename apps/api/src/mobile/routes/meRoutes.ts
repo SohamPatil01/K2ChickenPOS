@@ -288,7 +288,9 @@ export async function mobileMeRoutes(app: FastifyInstance) {
   app.post('/me/weekly-plans/:id/reorder-quote', async (request) => {
     const ctx = ctxOf(request);
     const { id } = idParam.parse(request.params);
-    const { storeId, lines, plan } = await planLines(ctx, id);
+    const body = z.object({ forDate: z.string().optional().nullable() }).parse(request.body ?? {});
+    const { storeId, lines, plan, forDate, dayOfWeek } = await planLines(ctx, id, body.forDate);
+    if (!lines.length) throw new HttpError(422, 'NO_ITEMS_TODAY', 'Nothing is scheduled on this plan for that day');
     const { quote, config } = await computeQuote(ctx, {
       storeId,
       fulfillment: plan.fulfillment === 'DELIVERY' ? 'DELIVERY' : 'PICKUP',
@@ -296,7 +298,7 @@ export async function mobileMeRoutes(app: FastifyInstance) {
       lines,
       redeemPoints: 0,
     });
-    return { planId: id, storeId, ...quoteResponse(quote, config) };
+    return { planId: id, storeId, forDate, dayOfWeek, ...quoteResponse(quote, config) };
   });
 
   // ---------- data rights ----------

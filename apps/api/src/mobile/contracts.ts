@@ -78,21 +78,31 @@ export const planItemSchema = z.object({
   pieces: z.number().int().positive().max(50).optional().nullable(),
   cutOptionId: z.string().max(32).optional().nullable(),
   notes: z.string().max(200).optional().nullable(),
+  /** Weekday this line belongs to (0=Sun…6=Sat IST). Lets one plan hold Mon curry + Wed boneless. */
+  dayOfWeek: z.number().int().min(0).max(6).optional().nullable(),
 });
 
-export const weeklyPlanSchema = z.object({
+const weeklyPlanFields = {
   name: z.string().trim().min(1).max(60).default('My weekly chicken'),
   storeId: z.string().min(1).max(64),
-  items: z.array(planItemSchema).min(1).max(10),
+  items: z.array(planItemSchema).min(1).max(20),
   dayOfWeek: z.number().int().min(0).max(6),
   reminderTime: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/),
   fulfillment: z.enum(['PICKUP', 'DELIVERY']).default('PICKUP'),
   addressId: z.string().max(64).optional().nullable(),
   slotPreference: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/).optional().nullable(),
+};
+
+export const weeklyPlanSchema = z.object(weeklyPlanFields).superRefine((v, ctx) => {
+  const days = [...new Set(v.items.map((i) => i.dayOfWeek).filter((d): d is number => d != null))];
+  if (days.length && !days.includes(v.dayOfWeek)) {
+    ctx.addIssue({ code: 'custom', path: ['dayOfWeek'], message: 'dayOfWeek must be one of the item weekdays' });
+  }
 });
-export const weeklyPlanPatchSchema = weeklyPlanSchema.partial().extend({
-  status: z.enum(['ACTIVE', 'PAUSED']).optional(),
-});
+export const weeklyPlanPatchSchema = z
+  .object(weeklyPlanFields)
+  .partial()
+  .extend({ status: z.enum(['ACTIVE', 'PAUSED']).optional() });
 
 export const consentSchema = z.object({
   channel: z.enum(['PUSH', 'WHATSAPP']),
