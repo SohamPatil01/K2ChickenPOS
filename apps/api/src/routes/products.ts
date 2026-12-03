@@ -531,23 +531,40 @@ export async function productRoutes(fastify: FastifyInstance) {
     }
   });
 
-  // Category management
-  fastify.post('/categories', async (request: any, reply: FastifyReply) => {
-    const { startDate, endDate, storeId: queryStoreId } = (request.query as any);
-    // Get default store for now (since auth is disabled)
-    const store = await prisma.store.findFirst({ 
-      where: { type: 'OWNER' },
-      select: { id: true, name: true, type: true, parentOwnerStoreId: true }
+  // Category management (managers/owners only, scoped to the user's owner store)
+  const categoryGuard = { preHandler: [fastify.authenticate, requireRole('MANAGER', 'OWNER')] };
+
+  async function ownerStoreIdFor(request: any): Promise<string | null> {
+    const user = getUser(request);
+    const store = await prisma.store.findUnique({
+      where: { id: user.storeId },
+      select: { id: true, type: true, parentOwnerStoreId: true },
     });
+    if (!store) return null;
+    return store.type === 'OWNER' ? store.id : store.parentOwnerStoreId;
+  }
 
-    if (!store) {
-      reply.code(404).send({ error: 'Store not found' });
-      return;
+  function categoryInput(body: any): { name?: string; sortOrder?: number } {
+    const out: { name?: string; sortOrder?: number } = {};
+    if (body?.name !== undefined) {
+      const name = String(body.name).trim();
+      if (name) out.name = name.slice(0, 80);
     }
+    if (body?.sortOrder !== undefined && Number.isFinite(Number(body.sortOrder))) {
+      out.sortOrder = Math.trunc(Number(body.sortOrder));
+    }
+    return out;
+  }
 
-    const ownerStoreId = store.type === 'OWNER' ? store.id : store.parentOwnerStoreId;
+  fastify.post('/categories', categoryGuard, async (request: any, reply: FastifyReply) => {
+    const ownerStoreId = await ownerStoreIdFor(request);
     if (!ownerStoreId) {
       reply.code(400).send({ error: 'Owner store not found' });
+      return;
+    }
+    const input = categoryInput(request.body);
+    if (!input.name) {
+      reply.code(400).send({ error: 'Category name is required' });
       return;
     }
 
@@ -555,8 +572,8 @@ export async function productRoutes(fastify: FastifyInstance) {
       const category = await prisma.category.create({
         data: {
           ownerStoreId,
-          name,
-          sortOrder: sortOrder || 0,
+          name: input.name,
+          sortOrder: input.sortOrder ?? 0,
         },
       });
 
@@ -570,24 +587,39 @@ export async function productRoutes(fastify: FastifyInstance) {
     }
   });
 
-  fastify.put('/categories/:id', async (request: any, reply: FastifyReply) => {
+  fastify.put('/categories/:id', categoryGuard, async (request: any, reply: FastifyReply) => {
     const { id } = (request.params as any);
-    const updates = request.body as any
+    const ownerStoreId = await ownerStoreIdFor(request);
+    const existing = await prisma.category.findUnique({ where: { id }, select: { ownerStoreId: true } });
+    if (!existing || !ownerStoreId || existing.ownerStoreId !== ownerStoreId) {
+      reply.code(404).send({ error: 'Category not found' });
+      return;
+    }
 
     try {
       const category = await prisma.category.update({
         where: { id },
-        data: updates,
+        data: categoryInput(request.body),
       });
 
       return category;
-    } catch (error) {
+    } catch (error: any) {
+      if (error?.code === 'P2002') {
+        reply.code(400).send({ error: 'Category name already exists' });
+        return;
+      }
       reply.code(500).send({ error: 'Failed to update category' });
     }
   });
 
-  fastify.delete('/categories/:id', async (request: any, reply: FastifyReply) => {
+  fastify.delete('/categories/:id', categoryGuard, async (request: any, reply: FastifyReply) => {
     const { id } = (request.params as any);
+    const ownerStoreId = await ownerStoreIdFor(request);
+    const existing = await prisma.category.findUnique({ where: { id }, select: { ownerStoreId: true } });
+    if (!existing || !ownerStoreId || existing.ownerStoreId !== ownerStoreId) {
+      reply.code(404).send({ error: 'Category not found' });
+      return;
+    }
     try {
       await prisma.category.delete({
         where: { id },

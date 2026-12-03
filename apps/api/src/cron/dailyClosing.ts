@@ -1,4 +1,4 @@
-import { dailyClosingService } from '../services/dailyClosingService';
+import { dailyClosingService } from '../services/dailyClosingService.js';
 
 /**
  * Daily Closing Cron Job

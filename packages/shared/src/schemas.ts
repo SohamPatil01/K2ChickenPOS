@@ -1,10 +1,18 @@
 import { z } from 'zod';
 
 // Auth
-export const loginSchema = z.object({
-  phone: z.string().min(10),
-  password: z.string().min(4).max(20).regex(/^\d+$/, 'PIN must contain only numbers'),
-});
+// Staff sign in by picking a profile (userId) — phone is still accepted for
+// older clients. The public profile list no longer exposes phone numbers.
+export const loginSchema = z
+  .object({
+    userId: z.string().min(1).optional(),
+    phone: z.string().min(10).optional(),
+    password: z.string().min(4).max(20).regex(/^\d+$/, 'PIN must contain only numbers'),
+  })
+  .refine((v) => Boolean(v.userId || v.phone), {
+    message: 'Select a profile to sign in',
+    path: ['userId'],
+  });
 
 export const refreshTokenSchema = z.object({
   refreshToken: z.string(),

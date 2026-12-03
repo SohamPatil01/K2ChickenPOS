@@ -5,13 +5,53 @@ import { prisma } from '@azela-pos/db';
 import { loginSchema } from '@azela-pos/shared';
 import { getUser } from '../utils/auth.js';
 
-interface LoginBody {
-  phone: string;
-  password: string;
+/**
+ * Per-account lockout for staff PINs. In-memory per warm instance — not a
+ * substitute for a shared store, but it stops a single instance from serving
+ * an unlimited brute force against one profile.
+ */
+const LOGIN_MAX_FAILURES = 8;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
+const loginFailures = new Map<string, { count: number; lockedUntil: number; firstAt: number }>();
+
+function lockKey(body: { userId?: string; phone?: string }): string {
+  return body.userId ? `u:${body.userId}` : `p:${String(body.phone || '').replace(/\D/g, '').slice(-10)}`;
+}
+
+function isLocked(key: string): number {
+  const entry = loginFailures.get(key);
+  if (!entry) return 0;
+  if (entry.lockedUntil > Date.now()) return Math.ceil((entry.lockedUntil - Date.now()) / 1000);
+  if (Date.now() - entry.firstAt > LOGIN_LOCK_MS) loginFailures.delete(key);
+  return 0;
+}
+
+function recordFailure(key: string) {
+  const now = Date.now();
+  const entry = loginFailures.get(key);
+  if (!entry || now - entry.firstAt > LOGIN_LOCK_MS) {
+    loginFailures.set(key, { count: 1, lockedUntil: 0, firstAt: now });
+    return;
+  }
+  entry.count += 1;
+  if (entry.count >= LOGIN_MAX_FAILURES) entry.lockedUntil = now + LOGIN_LOCK_MS;
 }
 
 export async function authRoutes(fastify: FastifyInstance) {
-  // Public endpoint to get login profiles (for login screen)
+  const signAccess = (user: { id: string; storeId: string; role: string }) =>
+    fastify.jwt.sign(
+      { userId: user.id, storeId: user.storeId, role: user.role, typ: 'access' },
+      { expiresIn: process.env.JWT_EXPIRES_IN || '15m' }
+    );
+
+  const signRefresh = (user: { id: string; storeId: string; role: string }) =>
+    fastify.jwt.sign(
+      { userId: user.id, storeId: user.storeId, role: user.role, typ: 'refresh' },
+      { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '7d' }
+    );
+
+  // Public endpoint for the login screen's profile picker. Returns no phone
+  // numbers — login is by userId + PIN.
   fastify.get('/profiles', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
       const users = await prisma.user.findMany({
@@ -19,7 +59,6 @@ export async function authRoutes(fastify: FastifyInstance) {
         select: {
           id: true,
           name: true,
-          phone: true,
           role: true,
         },
         orderBy: { name: 'asc' },
@@ -32,8 +71,7 @@ export async function authRoutes(fastify: FastifyInstance) {
         return roleDiff !== 0 ? roleDiff : a.name.localeCompare(b.name);
       });
 
-      // Cache successful responses only — never cache 5xx at the edge (see vercel.json note).
-      reply.header('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=600');
+      reply.header('Cache-Control', 'private, max-age=60');
       return sortedUsers;
     } catch (error: any) {
       console.error('[Auth] Failed to fetch profiles:', error?.message || error);
@@ -45,73 +83,53 @@ export async function authRoutes(fastify: FastifyInstance) {
   });
 
   fastify.post('/login', async (request: any, reply: FastifyReply) => {
+    let body;
     try {
-      const body = loginSchema.parse(request.body as any);
-      
-      console.log('[Auth] Login attempt for phone:', body.phone);
+      body = loginSchema.parse(request.body as any);
+    } catch {
+      reply.code(400).send({ error: 'Select a profile and enter your PIN' });
+      return;
+    }
 
+    const key = lockKey(body);
+    const lockedFor = isLocked(key);
+    if (lockedFor > 0) {
+      reply.header('Retry-After', String(lockedFor));
+      reply.code(429).send({ error: `Too many incorrect attempts. Try again in ${Math.ceil(lockedFor / 60)} min.` });
+      return;
+    }
+
+    try {
       const user = await prisma.user.findUnique({
-        where: { phone: body.phone },
-        include: { 
+        where: body.userId ? { id: body.userId } : { phone: body.phone },
+        include: {
           store: {
             select: {
               id: true,
               name: true,
               type: true,
-              // timezone is optional, don't select it to avoid errors if column doesn't exist
-            }
-          }
+            },
+          },
         },
       });
 
-      if (!user) {
-        console.log('[Auth] User not found for phone:', body.phone);
-        reply.code(401).send({ error: 'Invalid credentials' });
-        return;
-      }
+      const valid =
+        !!user &&
+        user.isActive &&
+        !!user.passwordHash &&
+        (await bcrypt.compare(body.password, user.passwordHash));
 
-      if (!user.isActive) {
-        console.log('[Auth] User is inactive:', body.phone);
-        reply.code(401).send({ error: 'Invalid credentials' });
-        return;
-      }
-
-      if (!user.passwordHash) {
-        console.log('[Auth] User has no password hash:', body.phone);
-        reply.code(401).send({ error: 'Invalid credentials' });
-        return;
-      }
-
-      const valid = await bcrypt.compare(body.password, user.passwordHash);
       if (!valid) {
-        console.log('[Auth] Password mismatch for phone:', body.phone);
+        recordFailure(key);
         reply.code(401).send({ error: 'Invalid credentials' });
         return;
       }
 
-      console.log('[Auth] Login successful for:', user.name, user.phone);
-
-      const accessToken = fastify.jwt.sign(
-        {
-          userId: user.id,
-          storeId: user.storeId,
-          role: user.role,
-        },
-        { expiresIn: process.env.JWT_EXPIRES_IN || '15m' }
-      );
-
-      const refreshToken = fastify.jwt.sign(
-        {
-          userId: user.id,
-          storeId: user.storeId,
-          role: user.role,
-        },
-        { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '7d' }
-      );
+      loginFailures.delete(key);
 
       return {
-        accessToken,
-        refreshToken,
+        accessToken: signAccess(user),
+        refreshToken: signRefresh(user),
         user: {
           id: user.id,
           name: user.name,
@@ -127,26 +145,22 @@ export async function authRoutes(fastify: FastifyInstance) {
         },
       };
     } catch (error: any) {
-      console.error('[Auth] Login error:', error);
-      reply.code(500).send({ error: 'Login failed', details: error.message });
+      console.error('[Auth] Login error:', error?.message || error);
+      reply.code(500).send({ error: 'Login failed' });
     }
   });
 
   fastify.post('/refresh', async (request: any, reply: FastifyReply) => {
     try {
       const decoded = fastify.jwt.verify((request.body as any).refreshToken) as any;
+      // Tokens issued before the typ claim existed have none; accept those until they expire.
+      if (decoded?.typ && decoded.typ !== 'refresh') {
+        reply.code(401).send({ error: 'Invalid token' });
+        return;
+      }
       const user = await prisma.user.findUnique({
         where: { id: decoded.userId },
-        include: { 
-          store: {
-            select: {
-              id: true,
-              name: true,
-              type: true,
-              // timezone is optional, don't select it to avoid errors if column doesn't exist
-            }
-          }
-        },
+        select: { id: true, storeId: true, role: true, isActive: true },
       });
 
       if (!user || !user.isActive) {
@@ -154,24 +168,14 @@ export async function authRoutes(fastify: FastifyInstance) {
         return;
       }
 
-      const accessToken = fastify.jwt.sign(
-        {
-          userId: user.id,
-          storeId: user.storeId,
-          role: user.role,
-        },
-        { expiresIn: process.env.JWT_EXPIRES_IN || '15m' }
-      );
-
-      return { accessToken };
+      return { accessToken: signAccess(user) };
     } catch (err) {
       reply.code(401).send({ error: 'Invalid token' });
     }
   });
 
   fastify.post('/logout', async () => {
-    // In a stateless JWT system, logout is handled client-side
-    // For enhanced security, you could maintain a token blacklist
+    // Stateless JWT: the client drops its tokens.
     return { message: 'Logged out' };
   });
 
@@ -203,75 +207,6 @@ export async function authRoutes(fastify: FastifyInstance) {
     return user;
   });
 
-  // Temporary admin endpoint to reset all passwords to defaults
-  // SECURITY: Remove this endpoint after resetting passwords in production
-  // Usage: POST /api/v1/auth/reset-passwords?secret=YOUR_SECRET
-  fastify.post('/reset-passwords', async (request: any, reply: FastifyReply) => {
-    try {
-      // Require a secret to prevent unauthorized access
-      const resetSecret = process.env.PASSWORD_RESET_SECRET || 'CHANGE_THIS_IN_PRODUCTION';
-      const providedSecret = (request.query as any).secret || (request.body as any).secret;
-
-      if (providedSecret !== resetSecret) {
-        reply.code(401).send({ error: 'Unauthorized: Invalid secret' });
-        return;
-      }
-
-      console.log('[Auth] Resetting all passwords to defaults...');
-
-      const defaultPasswords = {
-        OWNER: '123456',
-        MANAGER: '234567',
-        CASHIER: '345678',
-        DRIVER: '456789',
-      };
-
-      const users = await prisma.user.findMany({
-        select: {
-          id: true,
-          name: true,
-          phone: true,
-          role: true,
-        },
-      });
-
-      const results = [];
-
-      for (const user of users) {
-        const defaultPassword = defaultPasswords[user.role as keyof typeof defaultPasswords];
-        
-        if (!defaultPassword) {
-          results.push({ user: user.name, phone: user.phone, status: 'skipped', reason: `Unknown role: ${user.role}` });
-          continue;
-        }
-
-        const passwordHash = await bcrypt.hash(defaultPassword, 10);
-        
-        await prisma.user.update({
-          where: { id: user.id },
-          data: { passwordHash },
-        });
-
-        results.push({ user: user.name, phone: user.phone, role: user.role, password: defaultPassword, status: 'reset' });
-      }
-
-      console.log('[Auth] Password reset complete:', results.length, 'users updated');
-
-      return {
-        success: true,
-        message: `Reset passwords for ${results.length} users`,
-        results,
-        defaultPasswords: {
-          OWNER: '123456',
-          MANAGER: '234567',
-          CASHIER: '345678',
-          DRIVER: '456789',
-        },
-      };
-    } catch (error: any) {
-      console.error('[Auth] Password reset error:', error);
-      reply.code(500).send({ error: 'Failed to reset passwords', details: error.message });
-    }
-  });
+  // The former POST /reset-passwords endpoint was removed: it was an
+  // unauthenticated backdoor. Use scripts/reset-passwords.ts locally instead.
 }
-

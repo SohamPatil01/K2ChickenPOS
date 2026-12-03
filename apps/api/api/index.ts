@@ -40,12 +40,34 @@ const ALLOWED_ORIGINS = [
   'http://localhost:3004',
 ];
 
+/** Exact hostname checks — substring matching let https://localhost.evil.com through. */
 function isAllowedCorsOrigin(origin?: string | null): boolean {
   if (!origin) return true;
   if (ALLOWED_ORIGINS.includes(origin)) return true;
-  if (origin.endsWith('.k2chicken.com') || origin === 'https://k2chicken.com') return true;
-  if (origin.includes('.vercel.app') || origin.includes('localhost')) return true;
-  return true; // permissive for POS clients; still reflect the request Origin
+  let host: string;
+  let protocol: string;
+  try {
+    const u = new URL(origin);
+    host = u.hostname.toLowerCase();
+    protocol = u.protocol;
+  } catch {
+    return false;
+  }
+  if (host === 'localhost' || host === '127.0.0.1') return true;
+  if (protocol !== 'https:') return false;
+  if (host === 'k2chicken.com' || host.endsWith('.k2chicken.com')) return true;
+  if (host === 'azeelaai.com' || host.endsWith('.azeelaai.com')) return true;
+  // This team's Vercel previews (k2-chicken-pos-web-git-….vercel.app etc.)
+  if (host.endsWith('.vercel.app') && host.startsWith('k2-chicken')) return true;
+  return false;
+}
+
+function clientIp(req: any): string {
+  const real = req?.headers?.['x-real-ip'];
+  if (typeof real === 'string' && real.trim()) return real.trim();
+  const xff = req?.headers?.['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
+  return req?.socket?.remoteAddress || '127.0.0.1';
 }
 
 function requestOrigin(req: any): string | undefined {
@@ -54,6 +76,10 @@ function requestOrigin(req: any): string | undefined {
 }
 
 function applyCorsHeaders(res: any, origin?: string | null) {
+  if (origin && !isAllowedCorsOrigin(origin)) {
+    res.setHeader('Vary', 'Origin');
+    return;
+  }
   if (origin) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -151,9 +177,22 @@ import { backupRoutes } from '../src/routes/backup.js';
 import { customerDisplayRoutes } from '../src/routes/customerDisplay.js';
 import { publicBillRoutes } from '../src/routes/publicBill.js';
 import { portalRoutes } from '../src/routes/portal.js';
+import { heldCartRoutes } from '../src/routes/heldCarts.js';
+import { cronRoutes } from '../src/routes/cron.js';
 import { mobileRoutes } from '../src/mobile/index.js';
 
 let app: any = null;
+
+
+/** JWT_SECRET is mandatory in production — never fall back to a public string. */
+function resolveJwtSecret(): string {
+  const s = process.env.JWT_SECRET;
+  if (s && s.length >= 16) return s;
+  if (process.env.NODE_ENV === 'production' || process.env.VERCEL) {
+    throw new Error('JWT_SECRET must be set (16+ chars) in production');
+  }
+  return 'local-dev-only-jwt-secret-do-not-use-in-prod';
+}
 
 async function build() {
   if (app) return app;
@@ -183,17 +222,13 @@ async function build() {
     max: 2000,
     timeWindow: '1 minute',
     skipOnError: true,
-    // Skip health, auth bootstrap, and CORS preflight (OPTIONS must not burn the budget).
-    skip: ((request: any): boolean => {
-      if ((request as any).method === 'OPTIONS') return true;
-      const u = String((request as any).url || '').split('?')[0];
-      return (
-        u === '/health' ||
-        u === '/' ||
-        u === '/api/v1/auth/login' ||
-        u === '/api/v1/auth/profiles' ||
-        u === '/api/v1/auth/refresh'
-      );
+    // Per client IP (the handler passes the real IP into inject() as remoteAddress).
+    keyGenerator: (request: any) => request.ip,
+    // Health checks and CORS preflight never burn the budget. Login is NOT exempt.
+    allowList: ((request: any): boolean => {
+      if (request.method === 'OPTIONS') return true;
+      const u = String(request.url || '').split('?')[0];
+      return u === '/health' || u === '/';
     }) as any,
     addHeaders: {
       'x-ratelimit-limit': true,
@@ -203,7 +238,7 @@ async function build() {
   } as any);
 
   await fastify.register(jwt, {
-    secret: process.env.JWT_SECRET || 'your-secret-key',
+    secret: resolveJwtSecret(),
   });
 
   // Add content-type parser for empty JSON bodies to prevent 415 errors
@@ -263,11 +298,8 @@ async function build() {
 
       const dbUrl = process.env.DATABASE_URL;
       const dbHostMatch = dbUrl.match(/@([^:]+):(\d+)\/([^?]+)/);
-      if (dbHostMatch) {
-        health.databaseHost = dbHostMatch[1];
-        health.databasePort = dbHostMatch[2];
-        health.databaseName = dbHostMatch[3];
-      }
+      // Host/port/name are not exposed publicly.
+      void dbHostMatch;
 
       const dbInfo = await prisma.$queryRaw<Array<{ db_name: string; db_version: string }>>`SELECT current_database() as db_name, version() as db_version`;
       if (dbInfo && dbInfo[0]) {
@@ -330,12 +362,14 @@ async function build() {
   await fastify.register(discountRoutes, { prefix: '/api/v1' });
   await fastify.register(dailyClosingRoutes, { prefix: '/api/v1' });
   await fastify.register(shiftRoutes, { prefix: '/api/v1/shifts' });
+  await fastify.register(heldCartRoutes, { prefix: '/api/v1/held-carts' });
   await fastify.register(preOrderRoutes, { prefix: '/api/v1/pre-orders' });
   await fastify.register(publicPreOrderRoutes, { prefix: '/api/v1/public' });
   await fastify.register(backupRoutes, { prefix: '/api/v1/backup' });
   await fastify.register(customerDisplayRoutes, { prefix: '/api/v1/customer-display' });
   await fastify.register(publicBillRoutes, { prefix: '/api/v1/public' });
   await fastify.register(portalRoutes, { prefix: '/api/v1/portal' });
+  await fastify.register(cronRoutes);
   // K2 Chicken customer mobile app (additive; see src/mobile/README.md)
   await fastify.register(mobileRoutes, { prefix: '/api/v1/mobile' });
 
@@ -417,6 +451,8 @@ export default async function handler(req: any, res: any) {
         headers,
         payload,
         query: req.query || {},
+        // Real client IP for rate limiting (Vercel's edge sets these headers).
+        remoteAddress: clientIp(req),
       });
     } catch (injectError: any) {
       console.error('Fastify inject error:', injectError);

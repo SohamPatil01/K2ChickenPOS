@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { FastifyInstance } from 'fastify';
+import { isSchedulerRequest } from '../utils/cronAuth.js';
 import { prisma } from '@azela-pos/db';
 import { buildFullDatabaseBackup } from '../services/fullDatabaseBackup.js';
 
@@ -30,31 +31,7 @@ function backupTxnSince(): { since: Date; days: number } {
 }
 
 function isBackupAdminRequest(request: any): boolean {
-  const backupSecret = process.env.BACKUP_SECRET;
-  const providedSecret =
-    (request.headers['x-backup-secret'] as string) || (request.query as any).secret;
-  const vercelCronHeader =
-    request.headers['x-vercel-cron'] ||
-    request.headers['X-Vercel-Cron'] ||
-    request.headers['X-VERCEL-CRON'];
-  const isVercelCron =
-    vercelCronHeader === '1' ||
-    vercelCronHeader === 'true' ||
-    vercelCronHeader === 'True' ||
-    !!vercelCronHeader;
-  const userAgent = (
-    request.headers['user-agent'] ||
-    request.headers['User-Agent'] ||
-    ''
-  ).toLowerCase();
-  const isVercelUserAgent =
-    userAgent.includes('vercel') || userAgent.includes('vercel-cron');
-  return (
-    isVercelCron ||
-    isVercelUserAgent ||
-    (backupSecret && providedSecret === backupSecret) ||
-    !backupSecret
-  );
+  return isSchedulerRequest(request);
 }
 
 interface BackupResponse {
@@ -74,43 +51,6 @@ interface BackupResponse {
  */
 export async function backupRoutes(fastify: FastifyInstance) {
   
-  /**
-   * GET /api/v1/backup/test-cron
-   * Test endpoint to verify cron job configuration
-   * This endpoint logs all headers to help diagnose cron job issues
-   */
-  fastify.get('/test-cron', async (request, reply) => {
-    const allHeaders = Object.keys(request.headers).reduce((acc, key) => {
-      acc[key] = request.headers[key];
-      return acc;
-    }, {} as Record<string, any>);
-    
-    const vercelCronHeader = request.headers['x-vercel-cron'] || 
-                            request.headers['X-Vercel-Cron'] ||
-                            request.headers['X-VERCEL-CRON'];
-    const userAgent = (request.headers['user-agent'] || request.headers['User-Agent'] || '').toLowerCase();
-    
-    return {
-      success: true,
-      message: 'Cron test endpoint',
-      timestamp: new Date().toISOString(),
-      headers: allHeaders,
-      cronDetection: {
-        hasVercelCronHeader: !!vercelCronHeader,
-        vercelCronHeaderValue: vercelCronHeader,
-        userAgent: userAgent,
-        isVercelCron: vercelCronHeader === '1' || vercelCronHeader === 'true' || !!vercelCronHeader,
-        isVercelUserAgent: userAgent.includes('vercel'),
-        environment: {
-          hasBackupSecret: !!process.env.BACKUP_SECRET,
-          backupStorageMethod: process.env.BACKUP_STORAGE_METHOD || 'vercel-blob',
-          hasBlobToken: !!process.env.BLOB_READ_WRITE_TOKEN,
-          hasDatabaseUrl: !!process.env.DATABASE_URL
-        }
-      }
-    };
-  });
-
   /**
    * GET /api/v1/backup/health
    * Health check for backup service
@@ -161,78 +101,21 @@ export async function backupRoutes(fastify: FastifyInstance) {
    * 
    * Authentication: Requires BACKUP_SECRET in header or query
    */
-  fastify.post('/create', async (request, reply): Promise<BackupResponse> => {
+  // Vercel Cron sends GET; manual scripts send POST.
+  fastify.route({ method: ['GET', 'POST'], url: '/create', handler: async (request: any, reply: any): Promise<BackupResponse> => {
     const requestId = Math.random().toString(36).substring(7);
     const startTime = Date.now();
     
     try {
-      // Log all request headers for debugging (in production, this helps diagnose cron issues)
-      const allHeaders = Object.keys(request.headers).reduce((acc, key) => {
-        acc[key] = request.headers[key];
-        return acc;
-      }, {} as Record<string, any>);
-      
-      fastify.log.info(`[Backup] Request received - ID: ${requestId}, Method: ${request.method}, URL: ${request.url}`);
-      fastify.log.info(`[Backup] Headers: ${JSON.stringify(allHeaders, null, 2)}`);
-      
-      // Verify backup secret for security
-      // If BACKUP_SECRET is not set, allow access (for initial setup)
-      // SECURITY: Set BACKUP_SECRET in production environment variables
-      const backupSecret = process.env.BACKUP_SECRET;
-      const providedSecret = (request.headers['x-backup-secret'] as string) || 
-                            (request.headers['x-backup-secret'] as string) ||
-                            (request.query as any).secret;
-      
-      // Allow Vercel Cron Jobs to authenticate
-      // Vercel sends x-vercel-cron header (value can be '1' or just present)
-      const vercelCronHeader = request.headers['x-vercel-cron'] || 
-                              request.headers['X-Vercel-Cron'] ||
-                              request.headers['X-VERCEL-CRON'];
-      const isVercelCron = vercelCronHeader === '1' || 
-                          vercelCronHeader === 'true' || 
-                          vercelCronHeader === 'True' ||
-                          !!vercelCronHeader;
-      
-      // Also check for Vercel's user-agent or other indicators
-      const userAgent = (request.headers['user-agent'] || request.headers['User-Agent'] || '').toLowerCase();
-      const isVercelUserAgent = userAgent.includes('vercel') || userAgent.includes('vercel-cron');
-      
-      // Check for Vercel's cron indicator in various forms
-      const hasVercelCronIndicator = isVercelCron || isVercelUserAgent;
-      
-      // Log authentication attempt for debugging
-      fastify.log.info(`[Backup] Auth check - RequestID: ${requestId}`);
-      fastify.log.info(`[Backup]   - VercelCron Header: ${vercelCronHeader} (exists: ${!!vercelCronHeader})`);
-      fastify.log.info(`[Backup]   - IsVercelCron: ${isVercelCron}`);
-      fastify.log.info(`[Backup]   - UserAgent: ${userAgent.substring(0, 100)}`);
-      fastify.log.info(`[Backup]   - IsVercelUserAgent: ${isVercelUserAgent}`);
-      fastify.log.info(`[Backup]   - HasVercelCronIndicator: ${hasVercelCronIndicator}`);
-      fastify.log.info(`[Backup]   - BACKUP_SECRET set: ${!!backupSecret}`);
-      fastify.log.info(`[Backup]   - ProvidedSecret: ${!!providedSecret}`);
-      
-      // Authenticate: Vercel Cron job OR valid secret OR no secret configured (for initial setup)
-      // Be more permissive for cron jobs - if it looks like a Vercel cron, allow it
-      const isAuthenticated = hasVercelCronIndicator || 
-                             (backupSecret && providedSecret === backupSecret) ||
-                             (!backupSecret);
-
-      if (!isAuthenticated) {
-        fastify.log.warn(`[Backup] Authentication failed - RequestID: ${requestId}`);
-        fastify.log.warn(`[Backup]   - VercelCron: ${isVercelCron}, HasSecret: ${!!backupSecret}, ProvidedSecret: ${!!providedSecret}`);
+      if (!isBackupAdminRequest(request)) {
+        fastify.log.warn(`[Backup] Unauthorized request - ID: ${requestId}`);
         reply.status(401);
         return {
           success: false,
-          message: 'Unauthorized: Invalid backup secret or not a Vercel Cron job',
+          message: 'Unauthorized',
           timestamp: new Date().toISOString()
         };
       }
-
-      // Log warning if BACKUP_SECRET is not set (for production security)
-      if (!backupSecret && !hasVercelCronIndicator) {
-        fastify.log.warn(`[Backup] BACKUP_SECRET not set - allowing backup without authentication (not recommended for production) - RequestID: ${requestId}`);
-      }
-      
-      fastify.log.info(`[Backup] Authentication successful - RequestID: ${requestId}, Source: ${hasVercelCronIndicator ? 'Vercel Cron' : 'Manual'}`);
 
       const timestamp = new Date().toISOString();
       const { since: txnSince, days: txnDays } = backupTxnSince();
@@ -445,7 +328,7 @@ export async function backupRoutes(fastify: FastifyInstance) {
         error: error.message || 'Unknown error occurred'
       };
     }
-  });
+  } });
 
   /**
    * POST /api/v1/backup/create-full
@@ -512,15 +395,7 @@ export async function backupRoutes(fastify: FastifyInstance) {
    */
   fastify.get('/list', async (request, reply) => {
     try {
-      const backupSecret = process.env.BACKUP_SECRET;
-      const providedSecret = (request.headers['x-backup-secret'] as string) || 
-                            (request.query as any).secret;
-      
-      // Allow Vercel Cron Jobs to authenticate (they send x-vercel-cron header)
-      const isVercelCron = request.headers['x-vercel-cron'] === '1';
-      
-      // Authenticate: either valid secret OR Vercel Cron job
-      const isAuthenticated = isVercelCron || (backupSecret && providedSecret === backupSecret);
+      const isAuthenticated = isBackupAdminRequest(request);
 
       if (!isAuthenticated) {
         reply.status(401);
@@ -1232,7 +1107,8 @@ async function storeInVercelBlob(backupJson: string, timestamp: string, filename
     
     const blob = await put(filename, backupJson, {
       access: 'public',
-      addRandomSuffix: false,
+      // Random suffix: backup URLs must not be guessable from the timestamp.
+      addRandomSuffix: true,
     });
 
     console.log(`[Backup] Successfully stored in Vercel Blob: ${blob.url}`);

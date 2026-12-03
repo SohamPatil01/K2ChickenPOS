@@ -44,6 +44,7 @@ import { hqYieldIntelligenceRoutes } from './routes/hq-yield-intelligence.js';
 import { hqReplenishmentRoutes } from './routes/hq-replenishment.js';
 import { backupRoutes } from './routes/backup.js';
 import { customerDisplayRoutes } from './routes/customerDisplay.js';
+import { publicBillRoutes } from './routes/publicBill.js';
 import { cronRoutes } from './routes/cron.js';
 import { portalRoutes } from './routes/portal.js';
 import { shiftRoutes } from './routes/shifts.js';
@@ -55,9 +56,29 @@ const fastify = Fastify({
   logger: true,
 });
 
+
+/** JWT_SECRET is mandatory in production — never fall back to a public string. */
+function resolveJwtSecret(): string {
+  const s = process.env.JWT_SECRET;
+  if (s && s.length >= 16) return s;
+  if (process.env.NODE_ENV === 'production' || process.env.VERCEL) {
+    throw new Error('JWT_SECRET must be set (16+ chars) in production');
+  }
+  return 'local-dev-only-jwt-secret-do-not-use-in-prod';
+}
+
 async function build() {
   await fastify.register(cors, {
-    origin: true,
+    // Dev server: allow local web apps only.
+    origin: (origin: string | undefined, cb: (err: Error | null, allow: boolean | string) => void) => {
+      if (!origin) return cb(null, true);
+      try {
+        const h = new URL(origin).hostname;
+        return cb(null, h === 'localhost' || h === '127.0.0.1' || /^192\.168\./.test(h) ? origin : false);
+      } catch {
+        return cb(null, false);
+      }
+    },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH', 'HEAD'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin', 'Cache-Control', 'Pragma', 'If-Modified-Since', 'Expires'],
@@ -71,16 +92,10 @@ async function build() {
           timeWindow: '1 minute',
           skipOnError: true,
           // Skip health, auth bootstrap, and CORS preflight (OPTIONS must not burn the budget).
-          skip: ((request: any): boolean => {
+          allowList: ((request: any): boolean => {
             if ((request as any).method === 'OPTIONS') return true;
             const u = String((request as any).url || '').split('?')[0];
-            return (
-              u === '/health' ||
-              u === '/' ||
-              u === '/api/v1/auth/login' ||
-              u === '/api/v1/auth/profiles' ||
-              u === '/api/v1/auth/refresh'
-            );
+            return u === '/health' || u === '/';
           }) as any,
           addHeaders: {
             'x-ratelimit-limit': true,
@@ -90,7 +105,7 @@ async function build() {
         } as any);
 
   await fastify.register(jwt, {
-    secret: process.env.JWT_SECRET || 'your-secret-key',
+    secret: resolveJwtSecret(),
   });
 
   // Register authenticate decorator
@@ -145,6 +160,7 @@ async function build() {
   await fastify.register(publicPreOrderRoutes, { prefix: '/api/v1/public' });
   await fastify.register(backupRoutes, { prefix: '/api/v1/backup' });
   await fastify.register(customerDisplayRoutes, { prefix: '/api/v1/customer-display' });
+  await fastify.register(publicBillRoutes, { prefix: '/api/v1/public' });
   await fastify.register(portalRoutes, { prefix: '/api/v1/portal' });
   await fastify.register(cronRoutes);
   // K2 Chicken customer mobile app (additive; see src/mobile/README.md)

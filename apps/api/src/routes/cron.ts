@@ -1,6 +1,7 @@
 import { FastifyInstance } from 'fastify';
-import { runDailyClosing } from '../cron/dailyClosing';
+import { runDailyClosing } from '../cron/dailyClosing.js';
 import type { AuthUser } from '../types/fastify.js';
+import { isSchedulerRequest } from '../utils/cronAuth.js';
 
 /**
  * Cron endpoints for scheduled tasks
@@ -8,20 +9,12 @@ import type { AuthUser } from '../types/fastify.js';
  */
 
 export async function cronRoutes(fastify: FastifyInstance) {
-  // Daily closing cron endpoint (triggered at 8 PM by Vercel Cron)
-  fastify.post('/api/v1/cron/daily-closing', async (request, reply) => {
+  // Daily closing cron endpoint. Vercel Cron sends GET with `Authorization: Bearer $CRON_SECRET`.
+  // Admins use POST /api/v1/cron/daily-closing/manual instead.
+  const scheduled = async (request: any, reply: any) => {
     try {
-      // Security: Only allow Vercel Cron or authenticated admin
-      const isVercelCron = request.headers['x-vercel-cron'] === '1';
-      const authUser = request.user as AuthUser | undefined;
-      const isAdmin =
-        authUser?.role === 'OWNER' || authUser?.role === 'MANAGER';
-
-      if (!isVercelCron && !isAdmin) {
-        return reply.code(403).send({
-          error: 'Forbidden',
-          message: 'Only Vercel Cron or admins can trigger this endpoint',
-        });
+      if (!isSchedulerRequest(request)) {
+        return reply.code(401).send({ error: 'Unauthorized' });
       }
 
       console.log('[API] Daily closing cron triggered');
@@ -36,10 +29,12 @@ export async function cronRoutes(fastify: FastifyInstance) {
       console.error('[API] Daily closing cron failed:', error);
       return reply.code(500).send({
         error: 'Internal Server Error',
-        message: error.message || 'Failed to run daily closing',
+        message: 'Failed to run daily closing',
       });
     }
-  });
+  };
+  fastify.get('/api/v1/cron/daily-closing', scheduled);
+  fastify.post('/api/v1/cron/daily-closing', scheduled);
 
   // Manual trigger endpoint (for testing or emergency use)
   fastify.post('/api/v1/cron/daily-closing/manual', {

@@ -225,34 +225,26 @@ export async function customerDisplayRoutes(fastify: FastifyInstance) {
     if (!storeId) return;
     const customerStoreIds = await getDisplayCustomerStoreIds(storeId);
 
-    const phone = String(request.query?.phone || '').trim();
-    const searchTerm = String(request.query?.q || '').trim();
-    if (!phone && !searchTerm) {
-      reply.code(400).send({ error: 'A phone number or search query is required' });
-      return;
+    // Customer-facing screen: only an exact 10-digit number is looked up, so a
+    // shopper can't browse other customers' names/numbers by typing a few digits.
+    const raw = String(request.query?.phone || request.query?.q || '').trim();
+    const digits = raw.replace(/\D/g, '').slice(-10);
+    if (digits.length < 10) {
+      return [];
     }
 
-    if (phone) {
-      const customer = await prisma.customer.findFirst({
-        where: { storeId: { in: customerStoreIds }, phone },
-        select: { id: true, name: true, phone: true, area: true, loyaltyPoints: true },
-      });
-      return customer ? displayCustomerView(customer) : null;
-    }
-
-    const digits = searchTerm.replace(/\D/g, '');
     const matches = await prisma.customer.findMany({
       where: {
         storeId: { in: customerStoreIds },
-        OR: [
-          { phone: { contains: searchTerm } },
-          ...(digits && digits !== searchTerm ? [{ phone: { contains: digits } }] : []),
-        ],
+        phone: { in: [digits, `+91${digits}`, `91${digits}`, `0${digits}`] },
       },
-      orderBy: [{ name: 'asc' }, { phone: 'asc' }],
-      take: 6,
+      orderBy: [{ updatedAt: 'desc' }],
+      take: 1,
       select: { id: true, name: true, phone: true, area: true, loyaltyPoints: true },
     });
+    if (request.query?.phone) {
+      return matches[0] ? displayCustomerView(matches[0]) : null;
+    }
     return matches.map(displayCustomerView);
   });
 
@@ -266,11 +258,8 @@ export async function customerDisplayRoutes(fastify: FastifyInstance) {
       const data = customerSchema.parse(request.body as any);
       const customer = await prisma.customer.upsert({
         where: { storeId_phone: { storeId: customerStoreId, phone: data.phone } },
-        update: {
-          name: data.name,
-          ...(data.email !== undefined ? { email: data.email } : {}),
-          ...(data.area !== undefined ? { area: data.area?.trim() || null } : {}),
-        },
+        // Never overwrite an existing customer's details from the public display.
+        update: {},
         create: {
           storeId: customerStoreId,
           name: data.name,

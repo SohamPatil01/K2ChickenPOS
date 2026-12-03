@@ -21,6 +21,16 @@ export interface ReceiptData {
   paymentMethod: string;
 }
 
+/** Escape untrusted text (customer names, product names) before writing HTML. */
+function esc(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export function printReceipt(data: ReceiptData) {
   const printWindow = window.open('', '_blank');
   if (!printWindow) {
@@ -33,7 +43,7 @@ export function printReceipt(data: ReceiptData) {
     <html>
     <head>
       <meta charset="UTF-8">
-      <title>Receipt - ${data.saleNo}</title>
+      <title>Receipt - ${esc(data.saleNo)}</title>
       <style>
         @media print {
           @page {
@@ -159,30 +169,30 @@ export function printReceipt(data: ReceiptData) {
       <div class="header">
         <h1>K2 Chicken</h1>
         <p style="font-size:10px;margin:2px 0;">GSTIN: 27ATGPP7842L1Z0</p>
-        ${data.storeAddress ? `<p>${data.storeAddress}</p>` : `<p>Shop No. 4, 24K Glitterati, Vishal Nagar, Pimple Nilakh, Pune 411027</p>`}
-        <p>WhatsApp / Call: ${data.storePhone || '8484978622'}</p>
+        ${data.storeAddress ? `<p>${esc(data.storeAddress)}</p>` : `<p>Shop No. 4, 24K Glitterati, Vishal Nagar, Pimple Nilakh, Pune 411027</p>`}
+        <p>WhatsApp / Call: ${esc(data.storePhone || '8484978622')}</p>
         <p style="font-size:10px;">points.k2chicken.com · www.k2chicken.com</p>
       </div>
       
       <div class="receipt-info">
         <div>
           <span>Receipt #:</span>
-          <span>${data.saleNo}</span>
+          <span>${esc(data.saleNo)}</span>
         </div>
         <div>
           <span>Date:</span>
-          <span>${data.date}</span>
+          <span>${esc(data.date)}</span>
         </div>
         ${data.customerName ? `
         <div>
           <span>Customer:</span>
-          <span>${data.customerName}</span>
+          <span>${esc(data.customerName)}</span>
         </div>
         ` : ''}
         ${data.customerPhone ? `
         <div>
           <span>Phone:</span>
-          <span>${data.customerPhone}</span>
+          <span>${esc(data.customerPhone)}</span>
         </div>
         ` : ''}
       </div>
@@ -190,9 +200,9 @@ export function printReceipt(data: ReceiptData) {
       <div class="items">
         ${data.items.map(item => `
           <div class="item">
-            <div class="item-name">${item.name}</div>
+            <div class="item-name">${esc(item.name)}</div>
             <div class="item-details">
-              <span>${item.quantity} × ₹${item.unitPrice.toFixed(2)}</span>
+              <span>${esc(item.quantity)} × ₹${item.unitPrice.toFixed(2)}</span>
               <span>₹${item.total.toFixed(2)}</span>
             </div>
           </div>
@@ -225,7 +235,7 @@ export function printReceipt(data: ReceiptData) {
       <div class="payment">
         <div>
           <span>Payment Method:</span>
-          <span>${data.paymentMethod}</span>
+          <span>${esc(data.paymentMethod)}</span>
         </div>
         <div>
           <span>Amount Paid:</span>

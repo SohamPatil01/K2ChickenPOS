@@ -13,6 +13,26 @@ export function getUser(request: any): AuthUser {
   return user;
 }
 
+/** userId -> { active, checkedAt }. Short TTL so deactivation bites within a minute. */
+const ACTIVE_TTL_MS = 60 * 1000;
+const activeCache = new Map<string, { active: boolean; checkedAt: number }>();
+
+async function isUserActive(userId: string): Promise<boolean> {
+  const hit = activeCache.get(userId);
+  if (hit && Date.now() - hit.checkedAt < ACTIVE_TTL_MS) return hit.active;
+  let active: boolean;
+  try {
+    const user = await prisma.user.findUnique({ where: { id: userId }, select: { isActive: true } });
+    active = !!user?.isActive;
+  } catch {
+    // DB blip: the token signature is already verified — don't log the whole shop out.
+    return hit?.active ?? true;
+  }
+  activeCache.set(userId, { active, checkedAt: Date.now() });
+  if (activeCache.size > 5000) activeCache.clear();
+  return active;
+}
+
 export async function authenticate(
   request: any,
   reply: FastifyReply
@@ -22,6 +42,13 @@ export async function authenticate(
     const payload = request.user as any;
     if (!payload?.userId || !payload?.storeId) {
       return reply.code(401).send({ error: 'Invalid token' });
+    }
+    // Refresh tokens may only be exchanged at /auth/refresh, never used as bearer tokens.
+    if (payload.typ === 'refresh') {
+      return reply.code(401).send({ error: 'Invalid token' });
+    }
+    if (!(await isUserActive(payload.userId))) {
+      return reply.code(401).send({ error: 'Unauthorized' });
     }
     request.user = {
       userId: payload.userId,

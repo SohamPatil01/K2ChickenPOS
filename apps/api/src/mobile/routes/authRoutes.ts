@@ -18,6 +18,7 @@ import { otpEchoEnabled, resolveOtpSender } from '../providers/otpSender.js';
 import { ctxOf, requireCustomer } from '../auth.js';
 import { establishIdentity, resolveDefaultOwnerStoreId } from '../services/identity.js';
 import { createSession, refreshSession, revokeSession } from '../services/session.js';
+import { pinLockedSeconds, recordPinFailure, clearPinFailures, existingCustomerClaimAllowed, CLAIM_DISABLED_MESSAGE } from '../../utils/pinLockout.js';
 
 let dummy: string | null = null;
 const dummyHash = () => (dummy ??= bcrypt.hashSync('not-a-real-pin', 10));
@@ -123,9 +124,17 @@ export async function mobileAuthRoutes(app: FastifyInstance) {
       await bcrypt.compare(body.pin, dummyHash());
       throw new HttpError(404, 'NO_PIN', 'Set a PIN first (register or claim this number).');
     }
+    const lockedFor = pinLockedSeconds(phone);
+    if (lockedFor > 0) {
+      throw new HttpError(429, 'PIN_LOCKED', `Too many incorrect PINs. Try again in ${Math.ceil(lockedFor / 60)} min.`, { retryAfterSeconds: lockedFor });
+    }
     let ok = false;
     for (const c of candidates) if (c.portalPinHash && (await bcrypt.compare(body.pin, c.portalPinHash))) ok = true;
-    if (!ok) throw new HttpError(401, 'PIN_INCORRECT', 'Incorrect PIN');
+    if (!ok) {
+      recordPinFailure(phone);
+      throw new HttpError(401, 'PIN_INCORRECT', 'Incorrect PIN');
+    }
+    clearPinFailures(phone);
     const { identityId } = await establishIdentity({ phone, method: 'PORTAL_PIN' });
     return { ...(await createSession(app, identityId, { platform: body.platform, appVersion: body.appVersion })), isNewCustomer: false };
   });
@@ -143,7 +152,8 @@ export async function mobileAuthRoutes(app: FastifyInstance) {
     if (!customers.length) return { exists: false, hasPin: false, name: null as string | null };
     const withPin = customers.find((c) => c.portalPinHash);
     const pick = withPin ?? [...customers].sort((a, b) => (b.loyaltyPoints || 0) - (a.loyaltyPoints || 0))[0]!;
-    return { exists: true, hasPin: Boolean(pick.portalPinHash), name: pick.name || null };
+    // Name is not returned: this endpoint is unauthenticated (phone → name enumeration).
+    return { exists: true, hasPin: Boolean(pick.portalPinHash), name: null as string | null };
   });
 
   /**
@@ -167,6 +177,9 @@ export async function mobileAuthRoutes(app: FastifyInstance) {
       (a, b) => Number(b.storeId === ownerStoreId) - Number(a.storeId === ownerStoreId) || (b.loyaltyPoints || 0) - (a.loyaltyPoints || 0)
     );
     const existing = ranked[0] ?? null;
+    if (existing && !existingCustomerClaimAllowed()) {
+      throw new HttpError(403, 'CLAIM_DISABLED', CLAIM_DISABLED_MESSAGE);
+    }
     const name = (body.name?.trim() || existing?.name || '').trim();
     if (!existing && name.length < 2) throw new HttpError(400, 'NAME_REQUIRED', 'Enter your name to create an account');
 

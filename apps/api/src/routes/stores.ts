@@ -5,14 +5,30 @@ import { resolveStoreDateRange, salesInDateRangeWhere, ymdDaysAgoInStoreTz, ymdI
 import { requireRole } from '../utils/auth.js';
 import { getUser } from '../utils/auth.js';
 
+/** The signed-in owner's own store. */
+async function resolveOwnerStore(request: any) {
+  const storeId = (getUser(request) as any).storeId;
+  const store = await prisma.store.findUnique({
+    where: { id: storeId },
+    select: { id: true, name: true, type: true, parentOwnerStoreId: true },
+  });
+  return store && store.type === 'OWNER' ? store : null;
+}
+
+/** True when `storeId` is the owner's store or one of its franchises. */
+async function ownsStore(request: any, storeId: string): Promise<boolean> {
+  const owner = await resolveOwnerStore(request);
+  if (!owner || !storeId) return false;
+  if (storeId === owner.id) return true;
+  const s = await prisma.store.findUnique({ where: { id: storeId }, select: { parentOwnerStoreId: true } });
+  return s?.parentOwnerStoreId === owner.id;
+}
+
 export async function storeRoutes(fastify: FastifyInstance) {
   // Get all franchises for owner
-  fastify.get('/franchises', async (request: FastifyRequest, reply: FastifyReply) => {
+  fastify.get('/franchises', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: FastifyRequest, reply: FastifyReply) => {
     try {
-      const ownerStore = await prisma.store.findFirst({
-        where: { type: 'OWNER' },
-        select: { id: true, name: true, type: true, parentOwnerStoreId: true }
-      });
+      const ownerStore = await resolveOwnerStore(request);
 
       if (!ownerStore) {
         reply.code(404).send({ error: 'Owner store not found' });
@@ -45,12 +61,9 @@ export async function storeRoutes(fastify: FastifyInstance) {
   });
 
   // Get all franchises with summary stats (must be before /franchises/:id so "summary" is not treated as id)
-  fastify.get('/franchises/summary', async (request: FastifyRequest, reply: FastifyReply) => {
+  fastify.get('/franchises/summary', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: FastifyRequest, reply: FastifyReply) => {
     try {
-      const ownerStore = await prisma.store.findFirst({
-        where: { type: 'OWNER' },
-        select: { id: true, name: true, type: true, parentOwnerStoreId: true }
-      });
+      const ownerStore = await resolveOwnerStore(request);
 
       if (!ownerStore) {
         reply.code(404).send({ error: 'Owner store not found' });
@@ -111,9 +124,13 @@ export async function storeRoutes(fastify: FastifyInstance) {
   });
 
   // Get single franchise/store details (supports both OWNER and FRANCHISE)
-  fastify.get('/franchises/:id', async (request: any, reply: FastifyReply) => {
+  fastify.get('/franchises/:id', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { id } = (request.params as any);
+      if (!(await ownsStore(request, id))) {
+        reply.code(404).send({ error: 'Store not found' });
+        return;
+      }
 
       const store = await prisma.store.findUnique({
         where: { id },
@@ -161,19 +178,16 @@ export async function storeRoutes(fastify: FastifyInstance) {
   });
 
   // Create new franchise
-  fastify.post('/franchises', async (request: any, reply: FastifyReply) => {
+  fastify.post('/franchises', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: any, reply: FastifyReply) => {
     try {
-      const { id } = (request.params as any);
+      const name = String((request.body as any)?.name || '');
 
       if (!name || name.trim() === '') {
         reply.code(400).send({ error: 'Franchise name is required' });
         return;
       }
 
-      const ownerStore = await prisma.store.findFirst({
-        where: { type: 'OWNER' },
-        select: { id: true, name: true, type: true, parentOwnerStoreId: true }
-      });
+      const ownerStore = await resolveOwnerStore(request);
 
       if (!ownerStore) {
         reply.code(404).send({ error: 'Owner store not found' });
@@ -218,9 +232,14 @@ export async function storeRoutes(fastify: FastifyInstance) {
   });
 
   // Update franchise
-  fastify.put('/franchises/:id', async (request: any, reply: FastifyReply) => {
+  fastify.put('/franchises/:id', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { id } = (request.params as any);
+      const name = String((request.body as any)?.name || '');
+      if (!(await ownsStore(request, id))) {
+        reply.code(404).send({ error: 'Franchise not found' });
+        return;
+      }
 
       if (!name || name.trim() === '') {
         reply.code(400).send({ error: 'Franchise name is required' });
@@ -273,9 +292,13 @@ export async function storeRoutes(fastify: FastifyInstance) {
   });
 
   // Delete franchise (soft delete - deactivate)
-  fastify.delete('/franchises/:id', async (request: any, reply: FastifyReply) => {
+  fastify.delete('/franchises/:id', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { id } = (request.params as any);
+      if (!(await ownsStore(request, id))) {
+        reply.code(404).send({ error: 'Store not found' });
+        return;
+      }
 
       const franchise = await prisma.store.findUnique({
         where: { id },
@@ -309,9 +332,13 @@ export async function storeRoutes(fastify: FastifyInstance) {
   });
 
   // Get franchise statistics
-  fastify.get('/franchises/:id/stats', async (request: any, reply: FastifyReply) => {
+  fastify.get('/franchises/:id/stats', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { id } = request.params as { id: string };
+      if (!(await ownsStore(request, id))) {
+        reply.code(404).send({ error: 'Store not found' });
+        return;
+      }
       const { startDate, endDate } = (request.query as any) || {};
 
       if (!id) {

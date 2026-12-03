@@ -546,6 +546,26 @@ export async function publicPreOrderRoutes(fastify: FastifyInstance) {
         return;
       }
 
+      // Public form: cap open bookings per phone so one person can't flood the kitchen queue.
+      const phone10 = normalizePhone(String(data.customerPhone || '')).slice(-10);
+      if (phone10.length < 10) {
+        reply.code(400).send({ error: 'Enter a valid 10-digit phone number' });
+        return;
+      }
+      const openForPhone = await prisma.preOrder.count({
+        where: {
+          customerPhone: { endsWith: phone10 },
+          status: { in: ['PENDING', 'CONFIRMED', 'READY'] },
+        },
+      });
+      if (openForPhone >= 3) {
+        reply.code(429).send({
+          error: 'You already have 3 open bookings. Please wait for them to be ready or call the shop.',
+          code: 'TOO_MANY_OPEN_BOOKINGS',
+        });
+        return;
+      }
+
       let readyAt: Date;
       try {
         readyAt = parseReadyAt(data.readyAt);

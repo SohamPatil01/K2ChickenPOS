@@ -31,29 +31,30 @@ function saleRangeWhere(storeId: string | { in: string[] }, dateFilter: { gte: D
   };
 }
 
+/** The signed-in owner's own store (never "the first OWNER store in the DB"). */
+async function resolveOwnerStore(request: any) {
+  const storeId = (getUser(request) as any).storeId;
+  const store = await prisma.store.findUnique({
+    where: { id: storeId },
+    select: { id: true, name: true, type: true, parentOwnerStoreId: true },
+  });
+  return store && store.type === 'OWNER' ? store : null;
+}
+
+async function isOwnStoreOrFranchise(ownerStoreId: string, storeId: string): Promise<boolean> {
+  if (storeId === ownerStoreId) return true;
+  const s = await prisma.store.findUnique({ where: { id: storeId }, select: { parentOwnerStoreId: true } });
+  return s?.parentOwnerStoreId === ownerStoreId;
+}
+
 export async function franchiseHQRoutes(fastify: FastifyInstance) {
   // Get overall HQ dashboard summary
-  fastify.get('/dashboard', async (request: any, reply: FastifyReply) => {
+  fastify.get('/dashboard', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { startDate, endDate } = (request.query as any) || {};
       const dateFilter = getDateRange(startDate, endDate);
 
-      // Try to get ownerStoreId from authenticated user, fallback to default store
-      let ownerStoreId = '';
-
-      try {
-        const user = getUser(request);
-        ownerStoreId = (user as any).storeId || '';
-      } catch (error) {
-        // Not authenticated, use oldest OWNER store as fallback
-        console.log('[HQ Dashboard] User not authenticated, using fallback store');
-        const defaultStore = await prisma.store.findFirst({
-          where: { type: 'OWNER' },
-          orderBy: { createdAt: 'asc' },
-          select: { id: true, name: true, type: true, parentOwnerStoreId: true }
-        });
-        ownerStoreId = defaultStore?.id || '';
-      }
+      const ownerStoreId = (getUser(request) as any).storeId || '';
 
       if (!ownerStoreId) {
         reply.code(400).send({ error: 'Owner store not found' });
@@ -195,12 +196,12 @@ export async function franchiseHQRoutes(fastify: FastifyInstance) {
   });
 
   // Get sales monitoring across all franchises
-  fastify.get('/sales-monitoring', async (request: any, reply: FastifyReply) => {
+  fastify.get('/sales-monitoring', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { startDate, endDate, franchiseId } = (request.query as any) || {};
       const dateFilter = getDateRange(startDate, endDate);
 
-      const ownerStore = await prisma.store.findFirst({ where: { type: 'OWNER' }, select: { id: true, name: true, type: true, parentOwnerStoreId: true } });
+      const ownerStore = await resolveOwnerStore(request);
       if (!ownerStore) {
         reply.code(404).send({ error: 'Owner store not found' });
         return;
@@ -208,6 +209,10 @@ export async function franchiseHQRoutes(fastify: FastifyInstance) {
 
       let storeIds: string[] = [];
       if (franchiseId && franchiseId !== 'all') {
+        if (!(await isOwnStoreOrFranchise(ownerStore.id, franchiseId))) {
+          reply.code(403).send({ error: 'Not your franchise' });
+          return;
+        }
         storeIds = [franchiseId];
       } else {
         const franchises = await prisma.store.findMany({
@@ -276,6 +281,10 @@ export async function franchiseHQRoutes(fastify: FastifyInstance) {
 
       let storeIds: string[] = [];
       if (franchiseId && franchiseId !== 'all') {
+        if (!(await isOwnStoreOrFranchise(ownerStoreId, franchiseId))) {
+          reply.code(403).send({ error: 'Not your franchise' });
+          return;
+        }
         storeIds = [franchiseId];
       } else {
         const franchises = await prisma.store.findMany({
@@ -284,7 +293,7 @@ export async function franchiseHQRoutes(fastify: FastifyInstance) {
             parentOwnerStoreId: ownerStoreId,
           },
         });
-        storeIds = [ownerStoreId, ...franchises.map((f) => f.id)];
+        storeIds = [ownerStore.id, ...franchises.map((f) => f.id)];
       }
 
       // Get all products from owner store
@@ -360,9 +369,9 @@ export async function franchiseHQRoutes(fastify: FastifyInstance) {
   });
 
   // Get compliance status
-  fastify.get('/compliance', async (request: FastifyRequest, reply: FastifyReply) => {
+  fastify.get('/compliance', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: FastifyRequest, reply: FastifyReply) => {
     try {
-      const ownerStore = await prisma.store.findFirst({ where: { type: 'OWNER' }, select: { id: true, name: true, type: true, parentOwnerStoreId: true } });
+      const ownerStore = await resolveOwnerStore(request);
       if (!ownerStore) {
         reply.code(404).send({ error: 'Owner store not found' });
         return;
@@ -426,12 +435,12 @@ export async function franchiseHQRoutes(fastify: FastifyInstance) {
   });
 
   // Get payments and commissions
-  fastify.get('/payments-commissions', async (request: any, reply: FastifyReply) => {
+  fastify.get('/payments-commissions', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { startDate, endDate, franchiseId } = (request.query as any) || {};
       const dateFilter = getDateRange(startDate, endDate);
 
-      const ownerStore = await prisma.store.findFirst({ where: { type: 'OWNER' }, select: { id: true, name: true, type: true, parentOwnerStoreId: true } });
+      const ownerStore = await resolveOwnerStore(request);
       if (!ownerStore) {
         reply.code(404).send({ error: 'Owner store not found' });
         return;
@@ -439,6 +448,10 @@ export async function franchiseHQRoutes(fastify: FastifyInstance) {
 
       let storeIds: string[] = [];
       if (franchiseId && franchiseId !== 'all') {
+        if (!(await isOwnStoreOrFranchise(ownerStore.id, franchiseId))) {
+          reply.code(403).send({ error: 'Not your franchise' });
+          return;
+        }
         storeIds = [franchiseId];
       } else {
         const franchises = await prisma.store.findMany({
@@ -447,7 +460,7 @@ export async function franchiseHQRoutes(fastify: FastifyInstance) {
             parentOwnerStoreId: ownerStore.id,
           },
         });
-        storeIds = [ownerStoreId, ...franchises.map((f) => f.id)];
+        storeIds = [ownerStore.id, ...franchises.map((f) => f.id)];
       }
 
       // Calculate commissions/royalties (example: 5% of revenue)

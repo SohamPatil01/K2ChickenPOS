@@ -234,7 +234,7 @@ function withSaleItemCount(sale: any) {
 export async function saleRoutes(fastify: FastifyInstance) {
 
   // Get sales list
-  fastify.get('/', async (request: any, reply: FastifyReply) => {
+  fastify.get('/', { preHandler: [fastify.authenticate] }, async (request: any, reply: FastifyReply) => {
     try {
       const limit = Math.min(Math.max(parseInt((request.query as any).limit || '50', 10) || 50, 1), 500);
       const status = (request.query as any).status;
@@ -245,28 +245,11 @@ export async function saleRoutes(fastify: FastifyInstance) {
       const paymentMethod = (request.query as any).paymentMethod;
       const includeItems = truthyQueryFlag((request.query as any).includeItems);
 
-      // Try to get storeId from authenticated user, fallback to default store
-      let storeId = '';
-      let userId = '';
-      let userRole = '';
+      const authUser = getUser(request) as any;
+      const storeId: string = authUser.storeId;
+      const userId: string = authUser.userId;
+      const userRole: string = authUser.role;
       let storeIds: string[] = [];
-
-      try {
-        const user = getUser(request);
-        storeId = (user as any).storeId;
-        userId = (user as any).userId;
-        userRole = (user as any).role;
-      } catch (error) {
-        // Not authenticated, use oldest OWNER store as fallback
-        console.log('[Sales API] User not authenticated, using fallback store');
-        const defaultStore = await prisma.store.findFirst({
-          where: { type: 'OWNER' },
-          orderBy: { createdAt: 'asc' },
-          select: { id: true, name: true, type: true, parentOwnerStoreId: true }
-        });
-        storeId = defaultStore?.id || '';
-        userRole = 'OWNER';
-      }
 
       if (!storeId) {
         reply.code(400).send({ error: 'Store ID is required' });
@@ -2031,10 +2014,36 @@ export async function saleRoutes(fastify: FastifyInstance) {
         return;
       }
 
+      // Voided / refunded bills are closed — editing them would re-deduct stock
+      // and silently resurrect revenue.
+      if (existingSale.status === 'VOID' || existingSale.status === 'REFUNDED') {
+        reply.code(409).send({ error: 'This bill is voided or refunded and can no longer be edited' });
+        return;
+      }
+
       // Validate items
       if (!data.items || !Array.isArray(data.items) || data.items.length === 0) {
         reply.code(400).send({ error: 'At least one item is required' });
         return;
+      }
+      for (const item of data.items) {
+        const qtyKg = item.qtyKg == null ? 0 : Number(item.qtyKg);
+        const qtyPcs = item.qtyPcs == null ? 0 : Number(item.qtyPcs);
+        const rate = Number(item.rate);
+        const taxRate = item.taxRate == null ? 0 : Number(item.taxRate);
+        if (
+          !item.productId ||
+          typeof item.productId !== 'string' ||
+          !Number.isFinite(qtyKg) || qtyKg < 0 ||
+          !Number.isFinite(qtyPcs) || qtyPcs < 0 ||
+          qtyKg + qtyPcs <= 0 ||
+          !Number.isFinite(rate) || rate < 0 ||
+          !Number.isFinite(taxRate) || taxRate < 0 || taxRate > 100
+        ) {
+          reply.code(400).send({ error: 'Each item needs a product, a positive quantity and a non-negative rate' });
+          return;
+        }
+        item.taxRate = taxRate;
       }
 
       // Calculate totals
@@ -2052,7 +2061,33 @@ export async function saleRoutes(fastify: FastifyInstance) {
       subTotal = Math.round(subTotal * 100) / 100;
       taxTotal = Math.round(taxTotal * 100) / 100;
 
-      const discountTotal = parseFloat(data.discountTotal) || 0;
+      const discountTotal = Math.round((parseFloat(data.discountTotal) || 0) * 100) / 100;
+      if (discountTotal < 0 || discountTotal > subTotal + taxTotal) {
+        reply.code(400).send({ error: 'Discount must be between 0 and the bill amount' });
+        return;
+      }
+      const isCashier = authUser.role === 'CASHIER';
+
+      // Same discount ceiling as new bills. Cashiers can keep an already-approved
+      // discount, but raising it past the limit needs a manager.
+      if (isCashier && discountTotal > (existingSale.discountTotal || 0)) {
+        const config = await prisma.franchiseConfig
+          .findUnique({ where: { franchiseStoreId: existingSale.storeId } })
+          .catch(() => null);
+        if (config?.isDiscountLocked) {
+          reply.code(403).send({ error: 'Discount limits are locked by HQ.', locked: true });
+          return;
+        }
+        const allowedDiscountPercent = config?.allowedDiscountPercent || 10.0;
+        const maxAllowedDiscount = Math.round(((subTotal * allowedDiscountPercent) / 100) * 100) / 100;
+        if (discountTotal > maxAllowedDiscount) {
+          reply.code(403).send({
+            error: `Discount above ${allowedDiscountPercent}% needs a manager or owner to edit this bill.`,
+          });
+          return;
+        }
+      }
+
       const existingDelivery = await prisma.deliveryOrder.findUnique({
         where: { saleId: id },
         select: { deliveryFee: true },
@@ -2065,53 +2100,68 @@ export async function saleRoutes(fastify: FastifyInstance) {
       const grandTotal = Math.round((subTotal + taxTotal - discountTotal + deliveryFee) * 100) / 100;
       const roundedGrandTotal = Math.round(grandTotal);
 
-      await prisma.saleItem.deleteMany({
-        where: { saleId: id },
-      });
-
-      await prisma.saleItem.createMany({
-        data: data.items.map((item: any) => {
-          const qty = item.qtyKg || item.qtyPcs || 0;
-          const lineTotal = Math.round(qty * item.rate * 100) / 100;
-          const taxAmount = Math.round(lineTotal * (item.taxRate / 100) * 100) / 100;
-          return {
-            saleId: id,
-            productId: item.productId,
-            qtyKg: item.qtyKg,
-            qtyPcs: item.qtyPcs,
-            rate: item.rate,
-            lineTotal,
-            taxRate: item.taxRate,
-            taxAmount,
-          };
-        }),
-      });
+      // A cashier must not cut a bill below money already collected (cash pocketing).
+      // Managers/owners can, and should then refund via the refund flow.
+      const collected = (existingSale.payments || [])
+        .filter((p: any) => p.method !== 'CREDIT')
+        .reduce((sum: number, p: any) => sum + (Number(p.amount) || 0), 0);
+      if (isCashier && roundedGrandTotal + 0.5 < collected) {
+        reply.code(403).send({
+          error: `This bill already has ₹${Math.round(collected)} paid. Ask a manager to reduce it below that.`,
+        });
+        return;
+      }
 
       const unitMapPut = await loadProductUnitTypes(data.items.map((i) => i.productId));
-      await ensureInventoryDeductedForSale(
-        prisma,
-        id,
-        existingSale.storeId,
-        data.items,
-        unitMapPut
-      );
 
-      const updatedSale = await prisma.sale.update({
-        where: { id },
-        data: {
-          subTotal,
-          taxTotal,
-          discountTotal,
-          grandTotal: roundedGrandTotal,
-        },
-        include: {
-          items: {
-            include: { product: true },
+      const updatedSale = await prisma.$transaction(async (tx) => {
+        await tx.saleItem.deleteMany({
+          where: { saleId: id },
+        });
+
+        await tx.saleItem.createMany({
+          data: data.items.map((item: any) => {
+            const qty = item.qtyKg || item.qtyPcs || 0;
+            const lineTotal = Math.round(qty * item.rate * 100) / 100;
+            const taxAmount = Math.round(lineTotal * (item.taxRate / 100) * 100) / 100;
+            return {
+              saleId: id,
+              productId: item.productId,
+              qtyKg: item.qtyKg,
+              qtyPcs: item.qtyPcs,
+              rate: item.rate,
+              lineTotal,
+              taxRate: item.taxRate,
+              taxAmount,
+            };
+          }),
+        });
+
+        await ensureInventoryDeductedForSale(
+          tx,
+          id,
+          existingSale.storeId,
+          data.items,
+          unitMapPut
+        );
+
+        return tx.sale.update({
+          where: { id },
+          data: {
+            subTotal,
+            taxTotal,
+            discountTotal,
+            grandTotal: roundedGrandTotal,
           },
-          customer: customerWithAreaInclude,
-          payments: true,
-        },
-      });
+          include: {
+            items: {
+              include: { product: true },
+            },
+            customer: customerWithAreaInclude,
+            payments: true,
+          },
+        });
+      }, { timeout: 15000 });
 
       // Create audit log
       await prisma.auditLog.create({
@@ -2121,7 +2171,17 @@ export async function saleRoutes(fastify: FastifyInstance) {
           action: 'SALE_UPDATED',
           entityType: 'Sale',
           entityId: id,
-          metaJson: { saleNo: updatedSale.saleNo, grandTotal },
+          metaJson: {
+            saleNo: updatedSale.saleNo,
+            grandTotal,
+            before: {
+              subTotal: existingSale.subTotal,
+              discountTotal: existingSale.discountTotal,
+              grandTotal: existingSale.grandTotal,
+              status: existingSale.status,
+              itemCount: existingSale.items?.length ?? 0,
+            },
+          },
         },
       });
 

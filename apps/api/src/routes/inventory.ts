@@ -4,6 +4,7 @@ import { prisma, Prisma } from '@azela-pos/db';
 import { inventoryAdjustSchema, wastageSchema, resolveStoreDateRange } from '@azela-pos/shared';
 import { requireRole } from '../utils/auth.js';
 import { getUser } from '../utils/auth.js';
+import { canAccessStoreResource } from '../utils/storeScope.js';
 
 /** Signed delta and absolute ledger fields, using product unit with sensible fallback if the wrong field was sent */
 function resolveSignedAdjustQty(
@@ -81,6 +82,13 @@ export async function inventoryRoutes(fastify: FastifyInstance) {
       const queryStoreId = (request.query as any)?.storeId as string | undefined;
       const user = getUser(request as any);
       const storeId = queryStoreId || user.storeId;
+      const requestedLedger = (request.query as any)?.ledgerStoreId as string | undefined;
+      for (const sid of [queryStoreId, requestedLedger]) {
+        if (sid && !(await canAccessStoreResource(user.storeId, user.role, sid))) {
+          reply.code(403).send({ error: 'Not allowed to view this store' });
+          return;
+        }
+      }
 
       const store = await prisma.store.findUnique({
         where: { id: storeId },

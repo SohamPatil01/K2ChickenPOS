@@ -33,7 +33,7 @@ type LoginFormData = z.infer<typeof loginSchema>;
 interface UserProfile {
   id: string;
   name: string;
-  phone: string;
+  phone?: string;
   role: 'OWNER' | 'MANAGER' | 'CASHIER' | 'DRIVER';
 }
 
@@ -135,7 +135,7 @@ export default function LoginPage() {
   } = useForm<LoginFormData>({
     resolver: zodResolver(loginSchema),
     defaultValues: {
-      phone: '',
+      userId: '',
       password: '',
     },
   });
@@ -143,7 +143,7 @@ export default function LoginPage() {
   // Sync form values with state
   useEffect(() => {
     if (selectedProfile) {
-      setValue('phone', selectedProfile.phone);
+      setValue('userId', selectedProfile.id);
     }
   }, [selectedProfile, setValue]);
 
@@ -176,7 +176,7 @@ export default function LoginPage() {
 
     try {
       const response = await api.post('/api/v1/auth/login', {
-        phone: selectedProfile.phone,
+        userId: selectedProfile.id,
         password: password || data.password,
       });
 

@@ -3,10 +3,11 @@ import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { prisma } from '@azela-pos/db';
 import { createPOSchema } from '@azela-pos/shared';
 import { requireRole, getUser } from '../utils/auth.js';
+import { canAccessStoreResource } from '../utils/storeScope.js';
 
 export async function poRoutes(fastify: FastifyInstance) {
 
-  fastify.post('/', async (request: FastifyRequest, reply: FastifyReply) => {
+  fastify.post('/', { preHandler: [fastify.authenticate, requireRole('OWNER', 'MANAGER')] }, async (request: FastifyRequest, reply: FastifyReply) => {
     const data = createPOSchema.parse(request.body as any);
     
     // Get stores - allow both franchise and owner stores to create POs
@@ -194,33 +195,20 @@ export async function poRoutes(fastify: FastifyInstance) {
     return po;
   });
 
-  fastify.get('/', async (request: any, reply: FastifyReply) => {
+  fastify.get('/', { preHandler: [fastify.authenticate, requireRole('OWNER', 'MANAGER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { startDate, endDate, storeId: queryStoreId, status } = (request.query as any);
       
-      // Try to get user's store from authentication, fallback to default store
-      let storeId = '';
-      let userRole = '';
-      
-      try {
-        const user = getUser(request);
-        storeId = queryStoreId || (user as any).storeId || '';
-        userRole = (user as any).role || '';
-        console.log(`[PO API] Authenticated user - storeId: ${storeId}, role: ${userRole}`);
-      } catch (error) {
-        // Not authenticated, use query param or default to oldest OWNER store
-        if (queryStoreId) {
-          storeId = queryStoreId;
-          console.log(`[PO API] Using query store ID: ${storeId}`);
-        } else {
-          console.log('[PO API] User not authenticated, using fallback store');
-          const defaultStore = await prisma.store.findFirst({ 
-            where: { type: 'OWNER' },
-            orderBy: { createdAt: 'asc' }
-          });
-          storeId = defaultStore?.id || '';
-          userRole = 'OWNER';
-        }
+      const user = getUser(request) as any;
+      const userRole = user.role || '';
+      const storeId = queryStoreId || user.storeId || '';
+
+      if (
+        queryStoreId &&
+        !(await canAccessStoreResource(user.storeId, userRole, queryStoreId))
+      ) {
+        reply.code(403).send({ error: 'Not allowed to view this store' });
+        return;
       }
 
       if (!storeId) {
@@ -458,7 +446,7 @@ export async function poRoutes(fastify: FastifyInstance) {
     }
   });
 
-  fastify.post('/:id/submit', async (request: any, reply: FastifyReply) => {
+  fastify.post('/:id/submit', { preHandler: [fastify.authenticate, requireRole('OWNER', 'MANAGER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { id } = (request.params as any);
       const store = await prisma.store.findFirst({ where: { type: 'FRANCHISE' }, select: { id: true, name: true, type: true, parentOwnerStoreId: true } });
@@ -559,7 +547,7 @@ export async function poRoutes(fastify: FastifyInstance) {
     }
   });
 
-  fastify.post('/:id/reject', async (request: any, reply: FastifyReply) => {
+  fastify.post('/:id/reject', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { id } = (request.params as any);
       const store = await prisma.store.findFirst({ where: { type: 'OWNER' }, select: { id: true, name: true, type: true, parentOwnerStoreId: true } });
@@ -594,7 +582,7 @@ export async function poRoutes(fastify: FastifyInstance) {
     }
   });
 
-  fastify.post('/:id/dispatch', async (request: any, reply: FastifyReply) => {
+  fastify.post('/:id/dispatch', { preHandler: [fastify.authenticate, requireRole('OWNER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { id } = (request.params as any);
       const store = await prisma.store.findFirst({ where: { type: 'OWNER' }, select: { id: true, name: true, type: true, parentOwnerStoreId: true } });
@@ -659,7 +647,7 @@ export async function poRoutes(fastify: FastifyInstance) {
     }
   });
 
-  fastify.post('/dispatch/:dispatchId/receive', async (request: any, reply: FastifyReply) => {
+  fastify.post('/dispatch/:dispatchId/receive', { preHandler: [fastify.authenticate, requireRole('OWNER', 'MANAGER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { dispatchId } = (request.params as any);
       // Get default store and user (since auth is disabled for now)
@@ -730,7 +718,7 @@ export async function poRoutes(fastify: FastifyInstance) {
   });
 
   // Update received quantities for PO items (to account for shrinkage)
-  fastify.put('/:id/receive', async (request: any, reply: FastifyReply) => {
+  fastify.put('/:id/receive', { preHandler: [fastify.authenticate, requireRole('OWNER', 'MANAGER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { id } = (request.params as any);
       const { items } = (request.body as any); // Array of { itemId, receivedQtyKg?, receivedQtyPcs? }
@@ -792,7 +780,7 @@ export async function poRoutes(fastify: FastifyInstance) {
   });
 
   // Finalize PO - add received stock to inventory
-  fastify.post('/:id/finalize', async (request: any, reply: FastifyReply) => {
+  fastify.post('/:id/finalize', { preHandler: [fastify.authenticate, requireRole('OWNER', 'MANAGER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { id } = (request.params as any);
 
@@ -912,7 +900,7 @@ export async function poRoutes(fastify: FastifyInstance) {
   });
 
   // Calculate and apply sinkage after PO finalization
-  fastify.post('/:id/calculate-sinkage', async (request: any, reply: FastifyReply) => {
+  fastify.post('/:id/calculate-sinkage', { preHandler: [fastify.authenticate, requireRole('OWNER', 'MANAGER')] }, async (request: any, reply: FastifyReply) => {
     try {
       const { id } = (request.params as any);
       const { items } = (request.body as any); // Array of { itemId, sinkageQtyKg?, sinkageQtyPcs? }

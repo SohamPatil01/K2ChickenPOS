@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { FastifyInstance, FastifyReply } from 'fastify';
+import { pinLockedSeconds, recordPinFailure, clearPinFailures, existingCustomerClaimAllowed, CLAIM_DISABLED_MESSAGE } from '../utils/pinLockout.js';
 import bcrypt from 'bcryptjs';
 import { prisma } from '@azela-pos/db';
 import {
@@ -186,6 +187,10 @@ export async function portalRoutes(fastify: FastifyInstance) {
         });
       }
 
+      if (existing && !existingCustomerClaimAllowed()) {
+        return reply.code(403).send({ error: CLAIM_DISABLED_MESSAGE, code: 'CLAIM_DISABLED' });
+      }
+
       const pinHash = await bcrypt.hash(pin, 10);
       const now = new Date();
 
@@ -230,11 +235,17 @@ export async function portalRoutes(fastify: FastifyInstance) {
       };
     } catch (error: any) {
       console.error('[Portal] register failed:', error);
-      return reply.code(500).send({ error: 'Registration failed', details: error?.message });
+      return reply.code(500).send({ error: 'Registration failed' });
     }
   });
 
   fastify.post('/claim', portalAuthLimit, async (request: any, reply: FastifyReply) => {
+    // Claiming sets a PIN on an existing POS customer with no proof the caller owns
+    // the number (no OTP). Off unless explicitly enabled; customers can set a PIN
+    // at the counter or via the app's OTP sign-in instead.
+    if (!existingCustomerClaimAllowed()) {
+      return reply.code(403).send({ error: CLAIM_DISABLED_MESSAGE, code: 'CLAIM_DISABLED' });
+    }
     try {
       const body = (request.body as any) || {};
       const phone = normalizePhone(body.phone);
@@ -279,7 +290,7 @@ export async function portalRoutes(fastify: FastifyInstance) {
       };
     } catch (error: any) {
       console.error('[Portal] claim failed:', error);
-      return reply.code(500).send({ error: 'Could not set PIN', details: error?.message });
+      return reply.code(500).send({ error: 'Could not set PIN' });
     }
   });
 
@@ -310,10 +321,21 @@ export async function portalRoutes(fastify: FastifyInstance) {
         });
       }
 
+      const lockedFor = pinLockedSeconds(phone);
+      if (lockedFor > 0) {
+        reply.header('Retry-After', String(lockedFor));
+        return reply.code(429).send({
+          error: `Too many incorrect PINs. Try again in ${Math.ceil(lockedFor / 60)} min.`,
+          code: 'PIN_LOCKED',
+        });
+      }
+
       const ok = await bcrypt.compare(pin, customer.portalPinHash);
       if (!ok) {
+        recordPinFailure(phone);
         return reply.code(401).send({ error: 'Incorrect PIN' });
       }
+      clearPinFailures(phone);
 
       await ensureReferralCode(prisma, customer.id);
 
@@ -324,7 +346,7 @@ export async function portalRoutes(fastify: FastifyInstance) {
       };
     } catch (error: any) {
       console.error('[Portal] login failed:', error);
-      return reply.code(500).send({ error: 'Login failed', details: error?.message });
+      return reply.code(500).send({ error: 'Login failed' });
     }
   });
 
@@ -341,7 +363,6 @@ export async function portalRoutes(fastify: FastifyInstance) {
       return {
         exists: true,
         hasPin: Boolean(customer.portalPinHash),
-        name: customer.name,
       };
     } catch (error: any) {
       console.error('[Portal] lookup failed:', error);
@@ -432,7 +453,7 @@ export async function portalRoutes(fastify: FastifyInstance) {
         console.error('[Portal] profile update failed:', error);
         return reply
           .code(500)
-          .send({ error: 'Failed to update profile', details: error?.message });
+          .send({ error: 'Failed to update profile' });
       }
     }
   );
